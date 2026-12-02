@@ -36,7 +36,7 @@ const IP_MAX_ATTEMPTS = 10           // per IP per hour
 const IP_WINDOW_SECONDS = 60 * 60
 const GLOBAL_MAX_ATTEMPTS = 100      // across all IPs per day
 const GLOBAL_WINDOW_SECONDS = 24 * 60 * 60
-const MIN_PASSCODE_LENGTH = 8
+const MIN_PASSCODE_LENGTH = 1   // any non-empty passcode; the rate limits above slow guessing
 
 // Each chunk is stored as one Redis value; 384 KiB keeps the base64 ciphertext
 // (~512 KB) well under Upstash's request size limit.
