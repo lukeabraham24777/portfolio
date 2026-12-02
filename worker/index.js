@@ -8,10 +8,12 @@
 // the nodejs_compat flag (see wrangler.jsonc).
 import resume from '../api/resume.js'
 import downloads from '../api/downloads.js'
+import vault from '../api/vault.js'
 
 const ROUTES = {
   '/api/resume': resume,
   '/api/downloads': downloads,
+  '/api/vault': vault,
 }
 
 // Runs a Vercel-style handler against a Fetch API Request and returns a Response.
