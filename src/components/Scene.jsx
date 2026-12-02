@@ -959,10 +959,15 @@ const OverheadAurora = () => {
   )
 }
 
+// 90 peaks in two draw calls (one InstancedMesh per side count) instead of 90.
 const MountainRange = () => {
   const mat = useMemo(() => new THREE.ShaderMaterial({
     uniforms: { uRockColor: { value: new THREE.Color("#010101") }, uSnowColor: { value: new THREE.Color("#a0b0d0") } },
-    vertexShader: `varying float vHeight; void main() { vHeight = position.y + 0.5; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    vertexShader: `varying float vHeight; void main() { vHeight = position.y + 0.5; vec4 p = vec4(position, 1.0);
+      #ifdef USE_INSTANCING
+        p = instanceMatrix * p;
+      #endif
+      gl_Position = projectionMatrix * modelViewMatrix * p; }`,
     fragmentShader: `varying float vHeight; uniform vec3 uRockColor; uniform vec3 uSnowColor; void main() { float snowLine = smoothstep(0.5, 0.95, vHeight); float shadow = smoothstep(0.0, 0.4, vHeight); vec3 col = mix(uRockColor, uSnowColor, snowLine); gl_FragColor = vec4(col * shadow, 1.0); }`,
 
   }), [])
@@ -972,7 +977,24 @@ const MountainRange = () => {
       temp.push({ pos: [Math.cos(angle) * dist, -60, Math.sin(angle) * dist], scale: [300 + Math.random() * 500, 300 + Math.random() * 800, 300 + Math.random() * 500], rot: Math.random() * Math.PI, sides: Math.floor(Math.random() * 2) + 3 })
     } return temp;
   }, [])
-  return <group>{peaks.map((p, i) => <mesh key={i} position={p.pos} rotation={[0, p.rot, 0]} scale={p.scale} frustumCulled={false}><cylinderGeometry args={[0, 1.2, 1, p.sides]} /><primitive object={mat} attach="material" /></mesh>)}</group>
+  return <group>{[3, 4].map((sides) => <MountainPeaks key={sides} sides={sides} peaks={peaks.filter((p) => p.sides === sides)} material={mat} />)}</group>
+}
+const MountainPeaks = ({ sides, peaks, material }) => {
+  const ref = useRef()
+  useEffect(() => {
+    const o = new THREE.Object3D()
+    peaks.forEach((p, i) => {
+      o.position.set(...p.pos); o.rotation.set(0, p.rot, 0); o.scale.set(...p.scale); o.updateMatrix()
+      ref.current.setMatrixAt(i, o.matrix)
+    })
+    ref.current.instanceMatrix.needsUpdate = true
+  }, [peaks])
+  if (!peaks.length) return null
+  return (
+    <instancedMesh ref={ref} args={[null, null, peaks.length]} material={material} frustumCulled={false}>
+      <cylinderGeometry args={[0, 1.2, 1, sides]} />
+    </instancedMesh>
+  )
 }
 
 const Fireplace = ({ position, active }) => {
@@ -2205,18 +2227,52 @@ const Peripherals = () => {
     </group>
   )
 }
+// Snow falls on the GPU: each flake's start position lives in its (static)
+// instance matrix and its speed in an instanced attribute; the vertex shader
+// derives the current height from one shared "fall" uniform. Same flakes, same
+// speeds, same wrap from 0 back to 100 as the old per-frame CPU loop — without
+// recomposing 10k matrices and re-uploading them every frame.
 const Snow = ({ count = 10000 }) => {
-  const mesh = useRef(); const dummy = useMemo(() => new THREE.Object3D(), []);
-  const particles = useMemo(() => {
-    const temp = []; for (let i = 0; i < count; i++) temp.push({ speed: 0.02 + Math.random() * 0.03, pos: [Math.random() * 400 - 200, Math.random() * 100, Math.random() * 400 - 200] })
-    return temp;
+  const mesh = useRef()
+  const { speeds, matrices } = useMemo(() => {
+    const speeds = new Float32Array(count)
+    const matrices = new Float32Array(count * 16)
+    const m = new THREE.Matrix4()
+    for (let i = 0; i < count; i++) {
+      speeds[i] = 0.02 + Math.random() * 0.03
+      m.makeTranslation(Math.random() * 400 - 200, Math.random() * 100, Math.random() * 400 - 200)
+      m.toArray(matrices, i * 16)
+    }
+    return { speeds, matrices }
   }, [count])
+  const fall = useMemo(() => ({ value: 0 }), [])
+  const material = useMemo(() => {
+    const mat = new THREE.MeshStandardMaterial({ color: '#fff', emissive: '#fff', emissiveIntensity: 0.8 })
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uFall = fall
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute float aSpeed;\nuniform float uFall;')
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+          float startY = instanceMatrix[3][1];
+          transformed.y += 100.0 - mod(100.0 - startY + aSpeed * uFall, 100.0) - startY;`)
+    }
+    return mat
+  }, [fall])
+  useEffect(() => {
+    mesh.current.instanceMatrix.array.set(matrices)
+    mesh.current.instanceMatrix.needsUpdate = true
+    mesh.current.computeBoundingSphere()
+  }, [matrices])
   useFrame((_, delta) => {
-    const step = Math.min(delta, MAX_DELTA) * BASELINE_FPS // baseline-equivalent step → same fall speed everywhere
-    particles.forEach((particle, i) => { particle.pos[1] -= particle.speed * step; if (particle.pos[1] < 0) particle.pos[1] = 100; dummy.position.set(particle.pos[0], particle.pos[1], particle.pos[2]); dummy.updateMatrix(); mesh.current.setMatrixAt(i, dummy.matrix); });
-    mesh.current.instanceMatrix.needsUpdate = true;
-  });
-  return <instancedMesh ref={mesh} args={[null, null, count]}><sphereGeometry args={[0.04, 4, 4]} /><meshStandardMaterial color="#fff" emissive="#fff" emissiveIntensity={0.8} /></instancedMesh>
+    fall.value += Math.min(delta, MAX_DELTA) * BASELINE_FPS // baseline-equivalent step → same fall speed everywhere
+  })
+  return (
+    <instancedMesh ref={mesh} args={[null, null, count]} material={material}>
+      <sphereGeometry args={[0.04, 4, 4]}>
+        <instancedBufferAttribute attach="attributes-aSpeed" args={[speeds, 1]} />
+      </sphereGeometry>
+    </instancedMesh>
+  )
 }
 // ─── STATS COLLECTOR — reads renderer info each frame, pushes to the store so a
 // plain DOM overlay (App.jsx) can render it. Toggled via the '+' key. ──────────
@@ -2257,6 +2313,13 @@ const _dir = new THREE.Vector3()
 const _front = new THREE.Vector3()
 const _side = new THREE.Vector3()
 const _dummy = new THREE.Object3D()
+const _zoomedPos = new THREE.Vector3(0, 3.5, -1.3 * STAGE_SCALE)
+const _forward = new THREE.Vector3()
+const _target = new THREE.Vector3()
+const _peak = new THREE.Vector3()
+const _missOffset = new THREE.Vector3(0.9, 0.4, 0.9)
+const _catChairPos = new THREE.Vector3(0, 1.8, 4.2 * STAGE_SCALE)
+const _catFirePos = new THREE.Vector3(7 * STAGE_SCALE, 0.4, -1 * STAGE_SCALE)
 
 export const Scene = () => {
   const { lampOn, toggleLamp, catPosition, moveCat, sitDown, sitAtPiano, view, standUp, pcOn, togglePc } = useStore()
@@ -2676,8 +2739,7 @@ useEffect(() => {
         state.camera.position.lerp(PIANO_BENCH_SIT_POS, fpsSlerpFactor(0.03, delta))
         lookAtTarget = PIANO_BENCH_LOOK_AT
       } else if (zoomedIn) {
-        const zoomedPos = new THREE.Vector3(0, 3.5, -1.3 * STAGE_SCALE)
-        state.camera.position.lerp(zoomedPos, fpsSlerpFactor(0.05, delta))
+        state.camera.position.lerp(_zoomedPos, fpsSlerpFactor(0.05, delta))
         lookAtTarget = deskLookAt
       } else {
         state.camera.position.lerp(sitPos, fpsSlerpFactor(0.03, delta))
@@ -2711,7 +2773,7 @@ useEffect(() => {
 
       // Ball held: float in front of camera
       if (holdingBallRef.current && basketballRef.current && !ballInFlightRef.current) {
-        const forward = new THREE.Vector3(0, -0.25, -BALL_HOLD_DISTANCE)
+        const forward = _forward.set(0, -0.25, -BALL_HOLD_DISTANCE)
         forward.applyQuaternion(state.camera.quaternion)
         basketballRef.current.position.copy(state.camera.position).add(forward)
         // Clamp to scene bounds even while held
@@ -2743,9 +2805,9 @@ useEffect(() => {
         const t = Math.min(flightTRef.current, 1.0)
         const start = ballStartRef.current
         const target = shotGoodRef.current
-          ? HOOP_RIM_WORLD.clone()
-          : HOOP_RIM_WORLD.clone().add(new THREE.Vector3(0.9, 0.4, 0.9))
-        const peak = new THREE.Vector3(
+          ? _target.copy(HOOP_RIM_WORLD)
+          : _target.copy(HOOP_RIM_WORLD).add(_missOffset)
+        const peak = _peak.set(
           (start.x + target.x) * 0.5,
           Math.max(start.y, target.y) + 7.0,
           (start.z + target.z) * 0.5
@@ -2791,7 +2853,7 @@ useEffect(() => {
     const intersects = raycaster.intersectObjects(rayTargets, true)
     const hit = intersects.find(i => i.object.userData.interactive || i.object.parent?.userData.interactive)
     const type = hit?.object.userData.type || hit?.object.parent?.userData.type
-    setLookingAt(type)
+    if (type !== lookingAtRef.current) setLookingAt(type)
     lookingAtRef.current = type
 
     // Lamp hover scale + emissive lerp
@@ -2820,13 +2882,13 @@ useEffect(() => {
     // Proximity prompts
     if (!isSitting) {
       const camPos = state.camera.position
-      const catPos = catPosition === 'chair' ? new THREE.Vector3(0, 1.8, 4.2 * STAGE_SCALE) : new THREE.Vector3(7 * STAGE_SCALE, 0.4, -1 * STAGE_SCALE)
+      const catPos = catPosition === 'chair' ? _catChairPos : _catFirePos
       const distLamp = camPos.distanceTo(lampWorldPos)
       const distCat = camPos.distanceTo(catPos)
       const distChair = camPos.distanceTo(chairWorldPos)
 
       // Basketball proximity — use ball's current world position
-      const ballPos = basketballRef.current ? basketballRef.current.position : new THREE.Vector3(...BALL_SPAWN)
+      const ballPos = basketballRef.current ? basketballRef.current.position : _target.set(...BALL_SPAWN)
       const distBall = (!holdingBallRef.current && !ballInFlightRef.current)
         ? camPos.distanceTo(ballPos) : Infinity
 

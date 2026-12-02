@@ -233,7 +233,11 @@ function App() {
       {/* Cap pixel ratio at 2: identical on standard/retina (≤2x) displays, but
           prevents 3x–4x phones / high-DPI Windows scaling from allocating giant
           render buffers (buffer memory grows with the square of the ratio). */}
-      <Canvas dpr={[1, 2]}>
+      {/* antialias off: every frame is rendered into the post-processing
+          buffers and reaches the canvas as one full-screen pass, so canvas MSAA
+          never touches a visible edge — it only cost a 4× sample buffer and a
+          resolve every frame. */}
+      <Canvas dpr={[1, 2]} gl={{ antialias: false }}>
         <Scene />
       </Canvas>
       <Overlay />
