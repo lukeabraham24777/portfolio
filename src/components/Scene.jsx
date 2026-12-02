@@ -1644,6 +1644,274 @@ const ContactView = ({ onOpenLink }) => (
   </div>
 )
 
+// ── SECRET folder — passcode-gated drop box for text & files (see api/vault.js) ──
+// The passcode is checked server-side; it returns a 30-minute session token
+// that lives only in React state (never storage). Everything is encrypted at
+// rest on the server.
+const VAULT_API = '/api/vault'
+const SECRET_ACCENT = '#f43f5e'
+const VAULT_ERRORS = { 401: 'ACCESS DENIED', 429: 'TOO MANY ATTEMPTS — TRY LATER', 413: 'TOO LARGE', 500: 'NOT CONFIGURED' }
+
+class VaultError extends Error {
+  constructor(status, message) { super(message); this.status = status }
+}
+const vaultCall = async (token, action, payload = {}) => {
+  const r = await fetch(VAULT_API, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify({ action, ...payload }),
+  })
+  const body = await r.json().catch(() => ({}))
+  if (!r.ok) throw new VaultError(r.status, VAULT_ERRORS[r.status] || (body.error || 'SYSTEM ERROR').toUpperCase())
+  return body
+}
+
+const blobToBase64 = (blob) => new Promise((resolve, reject) => {
+  const fr = new FileReader()
+  fr.onload = () => resolve(String(fr.result).slice(String(fr.result).indexOf(',') + 1))
+  fr.onerror = () => reject(fr.error)
+  fr.readAsDataURL(blob)
+})
+const base64ToBytes = (b64) => {
+  const bin = atob(b64)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`)
+
+// Keep typing from reaching the window-level scene shortcuts — ESC still passes.
+const swallowSceneKeys = (e) => { if (e.key !== 'Escape') e.nativeEvent.stopPropagation() }
+
+const SecretLock = ({ onUnlock }) => {
+  const [passcode, setPasscode] = useState('')
+  const [error, setError] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const submit = async (e) => {
+    e.preventDefault()
+    if (busy || !passcode) return
+    setBusy(true)
+    try {
+      const { token, expiresAt } = await vaultCall(null, 'unlock', { passcode })
+      return onUnlock({ token, expiresAt })
+    } catch (err) {
+      setError(err instanceof VaultError ? err.message : 'CONNECTION FAILED')
+    } finally {
+      setBusy(false)
+    }
+    setPasscode('')
+  }
+  return (
+    <form onSubmit={submit} style={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '14px', padding: '24px' }}>
+      <div style={{ fontSize: '32px', color: SECRET_ACCENT, textShadow: `0 0 12px ${SECRET_ACCENT}` }}>🔒</div>
+      <h2 style={{ margin: 0, color: '#e6edf6', fontSize: '18px', letterSpacing: '3px' }}>SECRET FOLDER</h2>
+      <p style={{ margin: 0, fontSize: '12px', color: '#94a3b8' }}>Enter passcode to open.</p>
+      <div style={{ display: 'flex', gap: '10px' }}>
+        <input
+          type="password" autoFocus value={passcode} placeholder="PASSCODE" autoComplete="current-password"
+          onChange={(e) => { setPasscode(e.target.value); setError(null) }}
+          onKeyDown={swallowSceneKeys} onKeyUp={swallowSceneKeys}
+          style={{
+            background: 'rgba(0,0,0,0.4)', color: '#e6edf6', border: `2px solid ${error ? '#f87171' : SECRET_ACCENT}`,
+            borderRadius: '6px', padding: '6px 12px', fontFamily: "'Courier New', monospace", fontSize: '14px',
+            letterSpacing: '2px', width: '220px', outline: 'none',
+          }}
+        />
+        <button type="submit" disabled={busy} style={{
+          cursor: 'pointer', background: SECRET_ACCENT, color: '#0a0f1a', border: `2px solid ${SECRET_ACCENT}`, borderRadius: '6px',
+          padding: '6px 14px', fontFamily: "'Courier New', monospace", fontWeight: 'bold', fontSize: '12px',
+        }}>
+          {busy ? '…' : 'UNLOCK'}
+        </button>
+      </div>
+      <p style={{ margin: 0, minHeight: '14px', fontSize: '11px', color: '#f87171' }}>{error || ''}</p>
+    </form>
+  )
+}
+
+const smallBtn = (color) => ({
+  cursor: 'pointer', background: 'transparent', color, border: `1px solid ${color}`, borderRadius: '4px',
+  padding: '3px 8px', fontFamily: "'Courier New', monospace", fontSize: '10px', fontWeight: 'bold', whiteSpace: 'nowrap',
+})
+
+const SecretView = ({ token, onLocked }) => {
+  const [data, setData] = useState(null)      // { items, usedBytes, maxBytes, maxFileBytes }
+  const [text, setText] = useState('')
+  const [status, setStatus] = useState(null)  // progress / error line
+  const [busy, setBusy] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [openText, setOpenText] = useState(null)
+  const fileInput = useRef()
+
+  // Any 401 means the session expired — drop back to the lock screen.
+  const call = useCallback(async (action, payload) => {
+    try {
+      return await vaultCall(token, action, payload)
+    } catch (e) {
+      if (e instanceof VaultError && e.status === 401) onLocked()
+      throw e
+    }
+  }, [token, onLocked])
+
+  const refresh = useCallback(() => call('list').then(setData).catch((e) => setStatus(`✗ ${e.message}`)), [call])
+  useEffect(() => { refresh() }, [refresh])
+
+  const uploadFile = async (file) => {
+    const { id, chunkSize, chunks } = await call('begin', { name: file.name, type: file.type, size: file.size })
+    let done = 0
+    const next = { n: 0 }
+    // Three chunks in flight at a time
+    const worker = async () => {
+      while (next.n < chunks) {
+        const n = next.n++
+        const data = await blobToBase64(file.slice(n * chunkSize, (n + 1) * chunkSize))
+        await call('put', { id, n, data })
+        done++
+        setStatus(`↑ ${file.name} — ${Math.round((done / chunks) * 100)}%`)
+      }
+    }
+    await Promise.all([worker(), worker(), worker()])
+    await call('finish', { id })
+  }
+
+  const addFiles = async (files) => {
+    if (busy || !files.length) return
+    setBusy(true)
+    try {
+      for (const f of files) {
+        if (data && f.size > data.maxFileBytes) throw new Error(`${f.name} is over ${fmtBytes(data.maxFileBytes)}`)
+        setStatus(`↑ ${f.name} — 0%`)
+        await uploadFile(f)
+      }
+      setStatus('✓ STORED')
+    } catch (e) {
+      setStatus(`✗ ${e.message}`)
+    } finally {
+      setBusy(false)
+      refresh()
+    }
+  }
+
+  const addText = async () => {
+    if (busy || !text.trim()) return
+    setBusy(true)
+    try {
+      await call('text', { text })
+      setText('')
+      setStatus('✓ STORED')
+    } catch (e) {
+      setStatus(`✗ ${e.message}`)
+    } finally {
+      setBusy(false)
+      refresh()
+    }
+  }
+
+  const download = async (item) => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const { chunks } = item
+      const parts = []
+      for (let n = 0; n < chunks; n++) {
+        parts.push(base64ToBytes((await call('get', { id: item.id, n })).data))
+        setStatus(`↓ ${item.name} — ${Math.round(((n + 1) / chunks) * 100)}%`)
+      }
+      const url = URL.createObjectURL(new Blob(parts, { type: item.type || 'application/octet-stream' }))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = item.name
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 10000)
+      setStatus('✓ DOWNLOADED')
+    } catch (e) {
+      setStatus(`✗ ${e.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const remove = async (item) => {
+    if (busy || !window.confirm(`Delete "${item.name}" permanently?`)) return
+    setBusy(true)
+    try {
+      await call('delete', { id: item.id })
+      if (openText === item.id) setOpenText(null)
+      setStatus('✓ DELETED')
+    } catch (e) {
+      setStatus(`✗ ${e.message}`)
+    } finally {
+      setBusy(false)
+      refresh()
+    }
+  }
+
+  const copy = (item) => navigator.clipboard?.writeText(item.text)
+    .then(() => setStatus('✓ COPIED'), () => setStatus('✗ COPY FAILED'))
+
+  return (
+    <div
+      onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
+      onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false) }}
+      onDrop={(e) => { e.preventDefault(); setDragging(false); addFiles([...e.dataTransfer.files]) }}
+      style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', padding: '14px 16px', gap: '10px',
+        outline: dragging ? `2px dashed ${SECRET_ACCENT}` : 'none', outlineOffset: '-6px' }}
+    >
+      {/* Drop zone: paste text or add files */}
+      <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+        <textarea
+          value={text} placeholder="Paste or type text to stash…  (or drop files anywhere here)"
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { swallowSceneKeys(e); if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) addText() }}
+          onKeyUp={swallowSceneKeys}
+          style={{ flex: 1, height: '54px', resize: 'none', background: 'rgba(0,0,0,0.4)', color: '#e6edf6', border: `1px solid ${SECRET_ACCENT}88`,
+            borderRadius: '6px', padding: '6px 8px', fontFamily: "'Courier New', monospace", fontSize: '12px', outline: 'none' }}
+        />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <button onClick={addText} disabled={busy || !text.trim()} style={{ ...smallBtn(SECRET_ACCENT), flex: 1, fontSize: '11px' }}>+ SAVE TEXT</button>
+          <button onClick={() => fileInput.current.click()} disabled={busy} style={{ ...smallBtn(SECRET_ACCENT), flex: 1, fontSize: '11px' }}>+ ADD FILES</button>
+          <input ref={fileInput} type="file" multiple hidden onChange={(e) => { addFiles([...e.target.files]); e.target.value = '' }} />
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: '#64748b', flexShrink: 0 }}>
+        <span style={{ color: status?.startsWith('✗') ? '#f87171' : '#94a3b8' }}>{status || (data ? `${data.items.length} ITEM(S)` : 'LOADING…')}</span>
+        {data && <span>{fmtBytes(data.usedBytes)} / {fmtBytes(data.maxBytes)} · MAX FILE {fmtBytes(data.maxFileBytes)}</span>}
+      </div>
+
+      {/* Contents */}
+      <div style={{ flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        {data && data.items.length === 0 && (
+          <p style={{ margin: 'auto', fontSize: '12px', color: '#475569' }}>EMPTY — stash something above.</p>
+        )}
+        {data?.items.map((item) => (
+          <div key={item.id} style={{ border: `1px solid ${SECRET_ACCENT}33`, borderRadius: '6px', padding: '7px 10px', background: 'rgba(244,63,94,0.03)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ color: SECRET_ACCENT }}>{item.kind === 'text' ? '¶' : '▤'}</span>
+              <span style={{ flex: 1, minWidth: 0, fontSize: '12px', color: '#e6edf6', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.name}>{item.name}</span>
+              <span style={{ fontSize: '10px', color: '#64748b', whiteSpace: 'nowrap' }}>{fmtBytes(item.size)} · {new Date(item.createdAt).toLocaleDateString()}</span>
+              {item.kind === 'text' ? (
+                <>
+                  <button onClick={() => setOpenText(openText === item.id ? null : item.id)} style={smallBtn('#94a3b8')}>{openText === item.id ? 'HIDE' : 'VIEW'}</button>
+                  <button onClick={() => copy(item)} style={smallBtn('#94a3b8')}>COPY</button>
+                </>
+              ) : (
+                <button onClick={() => download(item)} disabled={busy} style={smallBtn('#94a3b8')}>↓ GET</button>
+              )}
+              <button onClick={() => remove(item)} disabled={busy} style={smallBtn('#f87171')}>✕</button>
+            </div>
+            {openText === item.id && (
+              <pre style={{ margin: '8px 0 2px', fontSize: '11px', color: '#cbd5e1', whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '160px', overflow: 'auto', userSelect: 'text' }}>{item.text}</pre>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 const Computer = ({ pcOn, isSitting }) => {
   const screenMat = useRef()
   const [screen, setScreen] = useState('home') // 'home' | 'projects' | 'resume' | 'contact'
@@ -1654,9 +1922,18 @@ const Computer = ({ pcOn, isSitting }) => {
   const [resumeUrl, setResumeUrl] = useState(null)
   const unlockResume = (blob) => setResumeUrl(URL.createObjectURL(blob))
   useEffect(() => () => { if (resumeUrl) URL.revokeObjectURL(resumeUrl) }, [resumeUrl])
+  // SECRET folder session ({ token, expiresAt }); null = locked. Memory only.
+  const [vaultSession, setVaultSession] = useState(null)
+  const lockVault = useCallback(() => setVaultSession(null), [])
+  // Re-lock the moment the session token expires
+  useEffect(() => {
+    if (!vaultSession) return
+    const t = setTimeout(lockVault, Math.max(0, vaultSession.expiresAt - Date.now()))
+    return () => clearTimeout(t)
+  }, [vaultSession, lockVault])
 
   // Always boot back to the desktop (and re-lock) whenever the PC is powered off
-  useEffect(() => { if (!pcOn) { setScreen('home'); setBrowserUrl(null); setResumeUrl(null) } }, [pcOn])
+  useEffect(() => { if (!pcOn) { setScreen('home'); setBrowserUrl(null); setResumeUrl(null); setVaultSession(null) } }, [pcOn])
 
   useFrame((state, delta) => {
     if (screenMat.current) {
@@ -1669,9 +1946,10 @@ const Computer = ({ pcOn, isSitting }) => {
     { id: 'projects', label: 'PROJECTS.EXE', color: '#38bdf8', glyph: '▤', desc: 'Selected work' },
     { id: 'resume',   label: 'RESUME.PDF',   color: '#a855f7', glyph: '▦', desc: 'Résumé / CV' },
     { id: 'contact',  label: 'CONTACT.SH',   color: '#4ade80', glyph: '▣', desc: 'Get in touch' },
+    { id: 'secret',   label: 'SECRET',       color: SECRET_ACCENT, glyph: '🗀', desc: 'Passcode required' },
   ]
-  const accents = { projects: '#38bdf8', resume: '#a855f7', contact: '#4ade80' }
-  const titles = { projects: 'PROJECTS.EXE', resume: 'RESUME.PDF', contact: 'CONTACT.SH' }
+  const accents = { projects: '#38bdf8', resume: '#a855f7', contact: '#4ade80', secret: SECRET_ACCENT }
+  const titles = { projects: 'PROJECTS.EXE', resume: 'RESUME.PDF', contact: 'CONTACT.SH', secret: 'SECRET/' }
 
   return (
     <group position={[0, 3.5, -1.5]} userData={{ interactive: true, type: 'computer' }}>
@@ -1716,7 +1994,7 @@ const Computer = ({ pcOn, isSitting }) => {
                 <p style={{ fontSize: '12px', color: '#94a3b8', margin: '0 0 22px' }}>
                   Welcome to the portfolio terminal. Select a program.
                 </p>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '16px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '14px' }}>
                   {apps.map(a => <AppTile key={a.id} app={a} onOpen={() => setScreen(a.id)} />)}
                 </div>
                 <div style={{ marginTop: 'auto', display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: '#475569', borderTop: '1px solid #1e3a5f', paddingTop: '8px' }}>
@@ -1741,11 +2019,16 @@ const Computer = ({ pcOn, isSitting }) => {
                   >
                     ↓ DOWNLOAD
                   </a>
+                ) : screen === 'secret' && vaultSession ? (
+                  <ChromeButton accent={SECRET_ACCENT} onClick={lockVault}>🔒 LOCK</ChromeButton>
                 ) : null}
               >
                 {screen === 'projects' && <ProjectsView onOpenLink={setBrowserUrl} />}
                 {screen === 'resume' && (resumeUrl ? <ResumeView url={resumeUrl} /> : <ResumeLock onUnlock={unlockResume} />)}
                 {screen === 'contact' && <ContactView onOpenLink={setBrowserUrl} />}
+                {screen === 'secret' && (vaultSession
+                  ? <SecretView token={vaultSession.token} onLocked={lockVault} />
+                  : <SecretLock onUnlock={setVaultSession} />)}
               </WindowChrome>
             )}
 
