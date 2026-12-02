@@ -31,7 +31,7 @@ Personal site: a React + three.js (react-three-fiber) "cottage" scene built with
 - Update the résumé: `RESUME_KEY=<64 hex> node scripts/encrypt-resume.js path/to/resume.pdf` → rewrites `api/_resume.enc.js`; commit that file (never the plaintext PDF — the repo is public). If you change the key, update the `RESUME_KEY` secret in Cloudflare too.
 
 ## SECRET folder
-- `VAULT_PASSCODE` — what the owner types (≥ 8 chars, compared exactly, constant-time). Changing it revokes all sessions.
+- `VAULT_PASSCODE` — what the owner types (any length, compared exactly, constant-time; the rate limits are what slow guessing, so longer is safer). Changing it revokes all sessions.
 - `VAULT_KEY` — 64 hex chars; encrypts everything stored and derives the session-signing key. Changing it makes stored items unreadable.
 - Unlock returns a 30-minute HMAC token, kept in React memory only and sent as `Authorization: Bearer`.
 
